@@ -3,7 +3,7 @@
 # SymDrift: One-Shot Generative Modeling under Symmetries
 
 
-<!-- [![Conference](http://img.shields.io/badge/NeurIPS-2026-4b44ce.svg)](https://arxiv.org/abs/2605.06140) -->
+[![Conference](http://img.shields.io/badge/NeurIPS-2026-4b44ce.svg)](https://neurips.cc/virtual/2026/loc/sydney/poster/151782)
 [![arXiv](https://img.shields.io/badge/arXiv-2605.06140-b31b1b.svg)](https://arxiv.org/abs/2605.06140)
 [![Checkpoints & Data](https://img.shields.io/badge/Checkpoints%20%26%20Data-10.5281%2Fzenodo.23008152-1682D4?logo=zenodo&logoColor=white)](https://doi.org/10.5281/zenodo.23008152)
 
