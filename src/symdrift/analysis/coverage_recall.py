@@ -1,4 +1,5 @@
 import logging
+import math
 from collections import defaultdict
 from copy import deepcopy
 from functools import partial
@@ -521,6 +522,7 @@ def evaluate_rmsd_batched(
     ratio=None,
     identifier="smiles",
     skip_disconnected=True,
+    max_perm_pairs=1e7,
     **job_kwargs,
 ):
     """Compute the RMSD matrix between reference and generated conformers for
@@ -531,6 +533,9 @@ def evaluate_rmsd_batched(
             conformers), `pos_generated` (generated conformers), `x`/`x_conf`
             (atomic numbers), `num_atoms`, optionally `automorphisms`, and the
             `identifier` field (e.g. `smiles`).
+        max_perm_pairs: With `brute_force_permutations=True`, the sample batch of a
+            molecule is reduced so that samples x references x permutations stays
+            below this number (the brute force materializes all of them at once).
     """
     assert worker_fn_type in ["rmsd_batched", "rmsd_wo_h_batched"], (
         "Only batched worker functions are supported in evaluate_rmsd_batched."
@@ -557,16 +562,26 @@ def evaluate_rmsd_batched(
             preds = preds[:num_preds]
         total_rmsd_computations += num_refs * num_preds
 
+        mol_batch_size = batch_size
+        if job_kwargs.get("brute_force_permutations", False):
+            # number of permutations within elements (heavy atoms only for wo_h)
+            z = d.x if worker_fn_type == "rmsd_batched" else d.x[d.x != 1]
+            n_perms = math.prod(
+                math.factorial(int(c)) for c in z.unique(return_counts=True)[1]
+            )
+            mol_batch_size = max(1, min(batch_size,
+                                        int(max_perm_pairs // (num_refs * n_perms))))
+
         # compute RMSD between generated and reference conformers in batches over
         # samples.
         rmsd_list = []
         for i0 in tqdm(
-            range(0, num_preds, batch_size),
+            range(0, num_preds, mol_batch_size),
             desc="Computing RMSD in batches",
             position=1,
             leave=False,
         ):
-            i1 = min(i0 + batch_size, num_preds)
+            i1 = min(i0 + mol_batch_size, num_preds)
             x_batch = preds[i0:i1]
             rmsd_batch = WORKER_FN_DICT[worker_fn_type](
                 x=x_batch,

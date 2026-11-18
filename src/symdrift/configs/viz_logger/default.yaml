@@ -1,0 +1,17 @@
+# @package callbacks.viz_logger
+# Opt-in training visualization logger (off by default). Enable with
+#   +viz_logger=default [viz_logger.smiles=...]
+# Writes fixed-noise samples + metrics for one molecule to <run_dir>/viz_log.
+_target_: symdrift.callbacks.TrainingVizLogger
+smiles: "COC(=O)c1nnon1"
+n_samples: 16
+seed: 0
+out_dir: viz_log
+# "log": log-spaced, per_decade snapshots per decade (dense in the first steps)
+# "linear": a snapshot every `every` steps; or an explicit list of steps
+steps: log
+per_decade: 8
+every: 1000
+# Also save the drifting field (V, V+, V-, x+V) on the fixed samples at each snapshot.
+# Set n_samples to generative_model.n_neg_per_pos to match the repulsion in training.
+log_drift: false

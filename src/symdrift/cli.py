@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import socket
@@ -17,6 +18,7 @@ from symdrift.analysis import (
     load_rmsd_predictions,
     print_covmat_results,
 )
+from symdrift.analysis.coverage_recall import WORKER_FN_DICT
 from symdrift.utils import RankedLogger, log_hyperparameters, print_config
 
 OmegaConf.register_new_resolver("uuid", lambda x: str(uuid.uuid1()))
@@ -327,6 +329,30 @@ def run_covmat_evaluation(
         return
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Save the evaluation settings (incl. the worker's default kwargs) next to the
+    # results, so every evaluation folder documents how it was computed
+    worker_defaults = {
+        k: p.default
+        for k, p in inspect.signature(WORKER_FN_DICT[worker_fn_type]).parameters.items()
+        if p.default is not inspect.Parameter.empty
+    }
+    settings = {
+        "path_generated": os.path.abspath(path_generated),
+        "path_dataset": os.path.abspath(path_dataset) if path_dataset else None,
+        "worker_fn_type": worker_fn_type,
+        "worker_fn_kwargs": {**worker_defaults, **job_kwargs},
+        "threshold": threshold,
+        "ratio": ratio,
+        "num_parallel": num_parallel,
+        "identifier": identifier,
+        "skip_disconnected": skip_disconnected,
+        "device": str(device),
+    }
+    os.makedirs(save_folder, exist_ok=True)
+    with open(os.path.join(save_folder, "covmat_settings.json"), "w") as f:
+        json.dump(settings, f, indent=4, default=str)
+
     log.info(f"Loading generated conformers from: {path_generated}")
 
     if "batched" in worker_fn_type:
