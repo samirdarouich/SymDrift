@@ -211,7 +211,9 @@ class DriftingMolecules(pl.LightningModule):
             x_drifted = (x + V_total).detach()
 
         # Compute RMSD loss
-        loss = get_rmsd_batched_scatter(x, x_drifted, batch_neg.batch).mean()
+        loss = get_rmsd_batched_scatter(
+            x, x_drifted, batch_neg.batch, eps=1e-12
+        ).mean()
 
         # Log metrics
         metrics = {"loss": loss}

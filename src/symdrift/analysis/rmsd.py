@@ -133,11 +133,13 @@ def pymatgen_match(
     return rmsd, aligned_sample
 
 
-def get_rmsd_batched_scatter(xi, xj, batch, align=False):
+def get_rmsd_batched_scatter(xi, xj, batch, align=False, eps=0.0):
+    """Per-graph RMSD. eps > 0 keeps the gradient finite when xi == xj
+    (d sqrt(u)/du = 1/(2 sqrt(u)) is infinite at u = 0)."""
     if align:
         xj = kabsch_batched_scatter(xi, xj, batch)
     diff = (xi - xj) ** 2
-    rmsd = scatter_mean(diff.sum(-1), batch, dim=0).sqrt()
+    rmsd = (scatter_mean(diff.sum(-1), batch, dim=0) + eps).sqrt()
     return rmsd
 
 

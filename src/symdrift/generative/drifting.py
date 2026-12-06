@@ -70,19 +70,24 @@ class DriftingField:
         )  # (Ts, N, N_neg)
 
         # Compute kernel (normalize over y and optionally over x)
-        w_pos = torch.softmax(logit_pos, dim=-1)  # softmax over y (columns)
-        w_neg = torch.softmax(logit_neg, dim=-1)  # softmax over y (columns)
         if self.normalize_over_x:
-            w_pos_ = torch.softmax(logit_pos, dim=-2)  # softmax over x (rows)
-            w_neg_ = torch.softmax(logit_neg, dim=-2)  # softmax over x (rows)
-            w_pos = torch.sqrt(w_pos * w_pos_)  # geometric mean
-            w_neg = torch.sqrt(w_neg * w_neg_)  # geometric mean
-            w_pos = w_pos / w_pos.sum(dim=-1, keepdim=True).clamp_min(
-                1e-12
-            )  # renormalize over y
-            w_neg = w_neg / w_neg.sum(dim=-1, keepdim=True).clamp_min(
-                1e-12
-            )  # renormalize over y
+            # Two-sided: geometric mean of the softmax over y and the softmax over x,
+            # re-normalized over y. Computed in log space as
+            #   softmax_y( 1/2 * (log_softmax_y + log_softmax_x) ),
+            # which is mathematically identical but cannot underflow: in probability
+            # space, samples that are nearest to no target got a row sum < 1e-12,
+            # i.e. zero drift (-> sqrt(0) NaN gradients / drift-normalization runaway).
+            w_pos = torch.softmax(
+                0.5 * (logit_pos.log_softmax(dim=-1) + logit_pos.log_softmax(dim=-2)),
+                dim=-1,
+            )
+            w_neg = torch.softmax(
+                0.5 * (logit_neg.log_softmax(dim=-1) + logit_neg.log_softmax(dim=-2)),
+                dim=-1,
+            )
+        else:
+            w_pos = torch.softmax(logit_pos, dim=-1)  # softmax over y (columns)
+            w_neg = torch.softmax(logit_neg, dim=-1)  # softmax over y (columns)
 
         # 7. Compute drift as weighted average of differences (T is dim=0, x is dim=1, y is dim=2).
         # Aim is compute the drift for each molecule in x as a weighted average of the
@@ -276,19 +281,24 @@ class EquivariantDriftingField:
         )  # (Ts, N, N_neg)
 
         # Compute kernel (normalize over y and optionally over x) (T, N, N_pos/N_neg)
-        w_pos = torch.softmax(logit_pos, dim=-1)  # softmax over y (columns)
-        w_neg = torch.softmax(logit_neg, dim=-1)  # softmax over y (columns)
         if self.normalize_over_x:
-            w_pos_ = torch.softmax(logit_pos, dim=-2)  # softmax over x (rows)
-            w_neg_ = torch.softmax(logit_neg, dim=-2)  # softmax over x (rows)
-            w_pos = torch.sqrt(w_pos * w_pos_)  # geometric mean
-            w_neg = torch.sqrt(w_neg * w_neg_)  # geometric mean
-            w_pos = w_pos / w_pos.sum(dim=-1, keepdim=True).clamp_min(
-                1e-12
-            )  # renormalize over y
-            w_neg = w_neg / w_neg.sum(dim=-1, keepdim=True).clamp_min(
-                1e-12
-            )  # renormalize over y
+            # Two-sided: geometric mean of the softmax over y and the softmax over x,
+            # re-normalized over y. Computed in log space as
+            #   softmax_y( 1/2 * (log_softmax_y + log_softmax_x) ),
+            # which is mathematically identical but cannot underflow: in probability
+            # space, samples that are nearest to no target got a row sum < 1e-12,
+            # i.e. zero drift (-> sqrt(0) NaN gradients / drift-normalization runaway).
+            w_pos = torch.softmax(
+                0.5 * (logit_pos.log_softmax(dim=-1) + logit_pos.log_softmax(dim=-2)),
+                dim=-1,
+            )
+            w_neg = torch.softmax(
+                0.5 * (logit_neg.log_softmax(dim=-1) + logit_neg.log_softmax(dim=-2)),
+                dim=-1,
+            )
+        else:
+            w_pos = torch.softmax(logit_pos, dim=-1)  # softmax over y (columns)
+            w_neg = torch.softmax(logit_neg, dim=-1)  # softmax over y (columns)
 
         # 7. Compute drift as weighted average of differences (T is dim=0, x is dim=1, y is dim=2).
         # Aim is compute the drift for each molecule in x as a weighted average of the
