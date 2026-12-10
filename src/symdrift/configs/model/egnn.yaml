@@ -1,0 +1,34 @@
+defaults:
+  - /optimizer@optimizer: adamw
+  - _self_
+
+# constant learning rate (no scheduler)
+scheduler: null
+
+# Small E(n)-equivariant GNN (EGNN as used in EDM, Hoogeboom et al. 2022).
+# The coordinate updates are linear combinations of relative positions, so a
+# planar input (z = 0) stays planar.
+model:
+  _target_: symdrift.model.EGNN
+  sphere_channels: 128     # hidden dimension
+  num_layers: 3            # number of equivariant blocks
+  inv_sublayers: 2         # invariant (GCL) sublayers per block
+  max_radius: 10.0         # radius graph cutoff (fully connected for small molecules)
+  max_neighbors: 32
+  # Edge types as in the ET-Flow model (extend_bond_index): the radius graph is
+  # extended by the molecular bonds if the data provides them (bonded_edge_index),
+  # radius edges get type 0, bonds bond type + 1. edge_attr_dim = 0 ignores the
+  # types, 1 uses them as a scalar edge feature (one-hot: edge_one_hot_types + 1).
+  edge_attr_dim: 1
+  edge_one_hot: false
+  edge_one_hot_types: 5
+  num_distance_basis: 64   # Gaussian RBF expansion of the distances
+  attention: false
+  tanh: false
+  coords_range: 15
+  normalization_factor: 1
+  aggregation_method: sum
+  # no time/noise conditioning (one-shot drifting)
+  use_noise_schedule_sigma_encoding: false
+
+grad_norm_max_val: 100

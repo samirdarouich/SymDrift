@@ -7,6 +7,7 @@ __all__ = [
     "batch_center_systems",
     "sample_noise",
     "sample_noise_like",
+    "sample_noise_2d",
     "sample_noise_like_2d",
     "sample_isotropic_Gaussian",
 ]
@@ -75,15 +76,49 @@ def sample_noise_like(
     return sample_noise(x.shape, batch, device=x.device, dtype=x.dtype)
 
 
-def sample_noise_like_2d(pos: torch.Tensor, batch: torch.Tensor):
+def sample_noise_2d(
+    shape: Tuple,
+    batch: Optional[torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype = torch.float64,
+) -> torch.Tensor:
     """
-    Sample 2d Gaussian noise and add zero z-component.
-    Center the noise to have zero center of geometry.
+    Sample Gaussian noise in the xy-plane based on input shape.
+    Only the first two coordinates are noised; all remaining coordinates
+    (e.g. z) are set to zero. Projected to the zero center of geometry
+    if invariant (same logic as ``sample_noise``).
+
+    Args:
+        shape: shape of the noise, last dimension is the spatial one (>= 2).
+        batch: Optional[torch.Tensor],
+        device: torch.device,
+        dtype: torch.dtype = torch.float64,
     """
-    z = torch.randn(pos.shape[0], 2, device=pos.device)
-    z = batch_center_systems(z, batch)  # zero center of geometry
-    z = torch.cat([z, torch.zeros(z.shape[0], 1, device=z.device)], dim=1)
-    return z
+    shape = tuple(shape)
+    if shape[-1] < 2:
+        raise ValueError(f"Last dimension must be >= 2 for 2d noise, got shape {shape}")
+
+    # sample centered noise in the plane (reuses the 3d logic)
+    noise_2d = sample_noise(shape[:-1] + (2,), batch, device=device, dtype=dtype)
+
+    # pad the remaining spatial dimensions with zeros
+    zeros = torch.zeros(shape[:-1] + (shape[-1] - 2,), device=device, dtype=dtype)
+    return torch.cat([noise_2d, zeros], dim=-1)
+
+
+def sample_noise_like_2d(
+    x: torch.Tensor,
+    batch: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """
+    Sample Gaussian noise in the xy-plane (zero z-component) based on input x.
+
+    Args:
+        x: input tensor, e.g. to infer shape.
+        batch: same as ``batch.batch`` to map each row of x to its system.
+                Set to None if one system or no invariance needed.
+    """
+    return sample_noise_2d(x.shape, batch, device=x.device, dtype=x.dtype)
 
 
 def sample_isotropic_Gaussian(

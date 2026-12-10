@@ -1,0 +1,16 @@
+# @package _global_
+
+# Plain ("base") drifting on the 2D toy C-C-C molecule with data augmentation:
+# every access of the molecule yields 500 copies, each rotated about the z-axis and
+# permuted by a graph automorphism (identity or swap of the two end carbons).
+defaults:
+  - toy_ccc_base
+  - override /transforms@dataset.transforms: toy_augment
+
+run:
+  experiment: toy_ccc_base_aug
+
+dataset:
+  transforms:
+    augment_conformers:
+      num_augs: 500

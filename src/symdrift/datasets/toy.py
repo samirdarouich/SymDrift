@@ -1,10 +1,14 @@
-from collections import defaultdict
 import math
+import logging
+
 import numpy as np
 import torch
 from sklearn.datasets import make_circles
-import logging
-from torch_geometric.data import Data
+from torch_geometric.data import InMemoryDataset
+from torch_geometric.transforms import Compose
+
+from symdrift.datasets.transforms import FeaturizeMolecule, RemoveCOMConformer
+from symdrift.datasets.utils import ConformerData
 
 logger = logging.getLogger(__name__)
 
@@ -97,437 +101,270 @@ def make_swissroll2d(n, noise=0.05, seed=None):
         + np.random.randn(n, 2).astype(np.float32) * noise
     )
 
-def generate_cc_harmonic_2d(
-    n_samples=1000,
-    r0=1.54,
-    bond_k=8.0,
-    T=300.0,
-    augment_with_rotations=False,
-    seed=None
-):
+
+
+# ---------------------------------------------------------------------------
+# All-carbon toy molecules (no hydrogens)
+#
+# The generators return the atoms in the order RDKit assigns to the bracket SMILES
+# of the molecule (``dm.to_mol(smiles, ordered=True)``, as used by all SMILES-based
+# transforms), so that bonds, automorphisms and orbit ids computed from the SMILES
+# refer to the same atoms as the positions. The geometry is built along the
+# chain/ring ("walk order") and then written out in RDKit order.
+#
+# RDKit order (checked with rdkit 2026.09):
+#   chains  [C][C]...[C]:     walking from one end the indices are 0, 2, 4, ..., then
+#                             the odd indices descending, e.g. 0-2-4-6-7-5-3-1 for 8 atoms
+#   ring    [C]1[C][C][C][C][C]1: walking around the ring 3-1-0-2-4-5
+# ToyConformerDataset verifies that the bonds agree with RDKit's.
+# ---------------------------------------------------------------------------
+
+KB = 8.617333e-5  # eV/K
+
+# RDKit index of the k-th atom when walking around the six-membered ring
+RING6_RDKIT_ORDER = [3, 1, 0, 2, 4, 5]
+
+
+def chain_rdkit_order(n_atoms):
+    """RDKit index of the k-th atom when walking along a linear carbon chain."""
+    half = (n_atoms + 1) // 2
+    return [2 * k if k < half else 2 * (n_atoms - 1 - k) + 1 for k in range(n_atoms)]
+
+
+def to_rdkit_order(positions_walk, walk_order, ring=False):
     """
+    Write positions given in walk order into RDKit atom order and build the
+    corresponding bonded edge index (both directions).
+
+    Args:
+        positions_walk: (n_samples, n_atoms, 3), atom k is the k-th atom along the walk.
+        walk_order: RDKit index of the k-th atom along the walk.
+        ring: whether the last atom is bonded to the first one.
+
     Returns:
-        positions: (n_samples, 2, 3)
-        bond_lengths: (n_samples,)
-        energies: (n_samples,)
+        positions: (n_samples, n_atoms, 3) in RDKit order.
+        bonded_edge_index: (2, n_edges) in RDKit order.
     """
-    kB=8.617333e-5  # eV/K
-    if seed is not None:
-        torch.random.manual_seed(seed)
-        
-    # Bond length std from Boltzmann
-    sigma = math.sqrt(kB * T / bond_k)
+    walk_order = torch.as_tensor(walk_order, dtype=torch.long)
+    positions = torch.empty_like(positions_walk)
+    positions[:, walk_order] = positions_walk
 
-    # Sample bond lengths
-    r = torch.normal(mean=r0, std=sigma, size=(n_samples,))
-
-    # Sample random 2D angles (rotate if wanted)
-    if augment_with_rotations:
-        theta = 2 * math.pi * torch.rand(n_samples)
-    else:
-        theta = 2 * math.pi * torch.ones(n_samples)
-
-    # Create positions
-    positions = torch.zeros(n_samples, 2, 3)
-
-    # Second carbon in 2D plane 
-    positions[:, 1, 0] = r * torch.cos(theta)
-    positions[:, 1, 1] = r * torch.sin(theta)
-
-    # bonded edges
-    i = torch.tensor([0,1])
-    j = torch.tensor([1,0])
-
-    # forward + reverse
-    bonded_edge_index = torch.cat(
-        [torch.stack([i,j]), torch.stack([j,i])], dim=1
-    ).unsqueeze(0).repeat(n_samples,1, 1)
-    
+    i = walk_order[:-1]
+    j = walk_order[1:]
+    if ring:
+        i = torch.cat([i, walk_order[-1:]])
+        j = torch.cat([j, walk_order[:1]])
+    bonded_edge_index = torch.cat([torch.stack([i, j]), torch.stack([j, i])], dim=1)
     return positions, bonded_edge_index
+
+
+def _get_generator(seed):
+    generator = torch.Generator()
+    if seed is not None:
+        generator.manual_seed(seed)
+    else:
+        generator.seed()
+    return generator
+
+
+def generate_cc_harmonic_2d(n_samples=1000, r0=1.54, bond_k=8.0, T=300.0, seed=None):
+    """
+    C-C with a harmonic bond, Boltzmann distributed at temperature T, along the x-axis.
+
+    Returns:
+        positions: (n_samples, 2, 3) in RDKit order of [C][C]
+        bonded_edge_index: (2, 2)
+    """
+    g = _get_generator(seed)
+    r = torch.normal(r0, math.sqrt(KB * T / bond_k), size=(n_samples,), generator=g)
+
+    positions = torch.zeros(n_samples, 2, 3)
+    positions[:, 1, 0] = r
+    return to_rdkit_order(positions, chain_rdkit_order(2))
+
 
 def generate_ccc_harmonic_2d(
     n_samples=1000,
     r0=1.54,
     theta0=120.0,
-    bond_k=8.0,
+    bond_k=5.0,
     angle_k=1.5,
     T=300.0,
-    augment_with_rotations=False,
-    augment_with_permutations=False,
     seed=None,
 ):
     """
+    C-C-C in the xy-plane with harmonic bonds and angle, Boltzmann distributed at
+    temperature T (T = 0 gives one rigid geometry).
+
     Returns:
-        positions: (n_samples, 3, 3)
-        bond_lengths: (n_samples,)
-        energies: (n_samples,)
+        positions: (n_samples, 3, 3) in RDKit order of [C][C][C] (middle carbon = 2)
+        bonded_edge_index: (2, 4)
     """
-    kB = 8.617333e-5  # eV/K
-    if seed is not None:
-        torch.random.manual_seed(seed)
-
-    r1 = torch.normal(r0, math.sqrt(kB * T / bond_k), size=(n_samples,))
-    r2 = torch.normal(r0, math.sqrt(kB * T / bond_k), size=(n_samples,))
-
-    # Sample angle and convert to radians
+    g = _get_generator(seed)
+    r1 = torch.normal(r0, math.sqrt(KB * T / bond_k), size=(n_samples,), generator=g)
+    r2 = torch.normal(r0, math.sqrt(KB * T / bond_k), size=(n_samples,), generator=g)
     theta = torch.normal(
-        theta0 * math.pi / 180.0, math.sqrt(kB * T / angle_k), size=(n_samples,)
+        math.radians(theta0), math.sqrt(KB * T / angle_k), size=(n_samples,), generator=g
     )
 
-    # Geometry C2 is middle atom and the angle is between C1-C2-C3
+    # Walk order: end - middle - end, middle atom at the origin, angle between both bonds
     positions = torch.zeros(n_samples, 3, 3)
     positions[:, 0, 0] = -r1
     positions[:, 2, 0] = -r2 * torch.cos(theta)
     positions[:, 2, 1] = r2 * torch.sin(theta)
-    
-    # bonded edges
-    i = torch.tensor([0,1])
-    j = torch.tensor([1,2])
+    return to_rdkit_order(positions, chain_rdkit_order(3))
 
-    # forward + reverse
-    bonded_edge_index = torch.cat(
-        [torch.stack([i,j]), torch.stack([j,i])], dim=1
-    ).unsqueeze(0).repeat(n_samples,1, 1)
-    
-    # Apply random rotations to each sample (sample unfiform angle between 0 and 2pi)
-    if augment_with_rotations:
-        angles = torch.rand(n_samples) * 2 * math.pi
-        cos_a, sin_a = angles.cos(), angles.sin()
-        R = torch.stack(
-            [
-                torch.stack([cos_a, -sin_a], dim=1),  # row 0
-                torch.stack([sin_a, cos_a], dim=1),  # row 1
-            ],
-            dim=1,
-        )  # (n_samples, 2, 2)
-        positions[:, :, :2] = torch.matmul(positions[:, :, :2], R.transpose(1, 2))
-
-    # Apply random permutations of the atoms
-    if augment_with_permutations:
-        perms = torch.stack([torch.randperm(3) for _ in range(n_samples)])
-        batch_idx = torch.arange(n_samples)[:, None]
-        positions = positions[batch_idx, perms]
-        
-        E = bonded_edge_index.shape[2]
-        batch_idx_edges = batch_idx[:, None].expand(n_samples, 2, E)
-        inv_perms = torch.zeros_like(perms)
-        inv_perms.scatter_(1, perms, torch.arange(3).repeat(n_samples, 1))
-        bonded_edge_index = inv_perms[batch_idx_edges, bonded_edge_index]
-
-    return positions, bonded_edge_index
 
 def generate_cccccc_harmonic_2d(
     n_samples=1000,
-    r0=1.40,
-    bond_k=8.0,
+    r0=1.54,
+    bond_k=5.0,
     factor=1.25,
     T=300.0,
-    augment_with_rotations=False,
-    augment_with_permutations=False,
     seed=None,
 ):
     """
+    Six-membered carbon ring in the xy-plane: a hexagon whose top and bottom atoms
+    are stretched by ``factor``, with a Boltzmann distributed scale r.
+
     Returns:
-        positions: (n_samples, 6, 3)
+        positions: (n_samples, 6, 3) in RDKit order of [C]1[C][C][C][C][C]1
+        bonded_edge_index: (2, 12)
     """
-    kB = 8.617333e-5  # eV/K
-
-    if seed is not None:
-        torch.manual_seed(seed)
-
-    # Sample bond fluctuation
-    r = torch.normal(
-        r0,
-        math.sqrt(kB * T / bond_k),
-        size=(n_samples,)
-    )
-
-    positions = torch.zeros(n_samples, 6, 3)
-
-    # Vertical scaling
-    h = factor * r  # top/bottom atoms
-
-    # Precompute constants
+    g = _get_generator(seed)
+    r = torch.normal(r0, math.sqrt(KB * T / bond_k), size=(n_samples,), generator=g)
+    h = factor * r
     sqrt3 = math.sqrt(3)
 
-    # Build hexagon explicitly
-    positions[:, 0, 0] = 0.0
-    positions[:, 0, 1] = h                 # top atom
-
-    positions[:, 1, 0] =  sqrt3/2 * r
-    positions[:, 1, 1] =  r/2
-
-    positions[:, 2, 0] =  sqrt3/2 * r
-    positions[:, 2, 1] = -r/2
-
-    positions[:, 3, 0] = 0.0
-    positions[:, 3, 1] = -h                # bottom atom
-
-    positions[:, 4, 0] = -sqrt3/2 * r
-    positions[:, 4, 1] = -r/2
-
-    positions[:, 5, 0] = -sqrt3/2 * r
-    positions[:, 5, 1] =  r/2
-
-    # hexagon connectivity (0-1-2-3-4-5-0)
-    i = torch.tensor([0,1,2,3,4,5])
-    j = torch.tensor([1,2,3,4,5,0])
-
-    # forward + reverse
-    bonded_edge_index = torch.cat(
-        [torch.stack([i,j]), torch.stack([j,i])], dim=1
-    ).unsqueeze(0).repeat(n_samples,1, 1)
-    
-    # ---- Rotations ----
-    if augment_with_rotations:
-        angles = torch.rand(n_samples) * 2 * math.pi
-        cos_a, sin_a = angles.cos(), angles.sin()
-
-        R = torch.stack(
-            [
-                torch.stack([cos_a, -sin_a], dim=1),
-                torch.stack([sin_a,  cos_a], dim=1),
-            ],
-            dim=1,
-        )
-
-        positions[:, :, :2] = torch.matmul(
-            positions[:, :, :2],
-            R.transpose(1, 2)
-        )
-
-    # ---- Permutations ----
-    if augment_with_permutations:
-        perms = torch.stack([torch.randperm(6) for _ in range(n_samples)])
-        batch_idx = torch.arange(n_samples)[:, None]
-        positions = positions[batch_idx, perms]
-        
-        E = bonded_edge_index.shape[2]
-        batch_idx_edges = batch_idx[:, None].expand(n_samples, 2, E)
-        inv_perms = torch.zeros_like(perms)
-        inv_perms.scatter_(1, perms, torch.arange(6).repeat(n_samples, 1))
-        bonded_edge_index = inv_perms[batch_idx_edges, bonded_edge_index]
-
-    return positions, bonded_edge_index
+    # Walk order around the ring, starting at the top atom
+    positions = torch.zeros(n_samples, 6, 3)
+    positions[:, 0, 1] = h
+    positions[:, 1, 0] = sqrt3 / 2 * r
+    positions[:, 1, 1] = r / 2
+    positions[:, 2, 0] = sqrt3 / 2 * r
+    positions[:, 2, 1] = -r / 2
+    positions[:, 3, 1] = -h
+    positions[:, 4, 0] = -sqrt3 / 2 * r
+    positions[:, 4, 1] = -r / 2
+    positions[:, 5, 0] = -sqrt3 / 2 * r
+    positions[:, 5, 1] = r / 2
+    return to_rdkit_order(positions, RING6_RDKIT_ORDER, ring=True)
 
 
 def generate_carbon_chain_2d(
     n_samples=1000,
     n_atoms=8,
     r0=1.60,
-    theta0=90,
-    bond_k=8.0,
-    angle_k=40.0,
+    theta0=90.0,
+    bond_k=5.0,
+    angle_k=1.5,
     T=300.0,
-    augment_with_rotations=False,
-    augment_with_permutations=False,
     seed=None,
 ):
     """
-    Generates a 2D zig-zag carbon chain with harmonic bond and angle fluctuations.
+    2D zig-zag carbon chain with harmonic bond and angle fluctuations.
 
     Returns:
-        positions: (n_samples, n_atoms, 3)
+        positions: (n_samples, n_atoms, 3) in RDKit order of [C][C]...[C]
+        bonded_edge_index: (2, 2 * (n_atoms - 1))
     """
-
-    kB = 8.617333e-5  # eV/K
-
-    if seed is not None:
-        torch.manual_seed(seed)
-
-    # --- Sample bond lengths ---
+    g = _get_generator(seed)
     r = torch.normal(
-        r0,
-        math.sqrt(kB * T / bond_k),
-        size=(n_samples, n_atoms - 1)
+        r0, math.sqrt(KB * T / bond_k), size=(n_samples, n_atoms - 1), generator=g
     )
-
-    # --- Sample angle fluctuations ---
     theta = torch.normal(
         math.radians(theta0),
-        math.sqrt(kB * T / angle_k),
-        size=(n_samples, n_atoms - 2)
+        math.sqrt(KB * T / angle_k),
+        size=(n_samples, n_atoms - 2),
+        generator=g,
     )
 
-    positions = torch.zeros(n_samples, n_atoms, 3)
-
-    # First bond along x-axis
-    positions[:, 1, 0] = r[:, 0]
-
-    # Direction vectors
+    # Direction of each bond: first along x, then rotate alternately by +/- theta
     directions = torch.zeros(n_samples, n_atoms - 1, 2)
     directions[:, 0] = torch.tensor([1.0, 0.0])
-
-    # Build zig-zag by rotating previous bond
     for i in range(1, n_atoms - 1):
-
-        # Alternate sign for zig-zag
         sign = -1 if i % 2 == 0 else 1
-
         angle = sign * theta[:, i - 1]
-
-        cos_a = torch.cos(angle)
-        sin_a = torch.sin(angle)
-
+        cos_a, sin_a = torch.cos(angle), torch.sin(angle)
         R = torch.stack(
             [
                 torch.stack([cos_a, -sin_a], dim=1),
-                torch.stack([sin_a,  cos_a], dim=1),
+                torch.stack([sin_a, cos_a], dim=1),
             ],
             dim=1,
         )  # (n_samples, 2, 2)
+        directions[:, i] = torch.bmm(directions[:, i - 1].unsqueeze(1), R).squeeze(1)
 
-        directions[:, i] = torch.bmm(
-            directions[:, i - 1].unsqueeze(1),
-            R
-        ).squeeze(1)
+    # Walk order: integrate the bond vectors along the chain
+    positions = torch.zeros(n_samples, n_atoms, 3)
+    positions[:, 1:, :2] = torch.cumsum(directions * r.unsqueeze(-1), dim=1)
+    return to_rdkit_order(positions, chain_rdkit_order(n_atoms))
 
-    # Scale by bond lengths
-    displacements = directions * r.unsqueeze(-1)
 
-    # Integrate positions
-    positions[:, 1:, :2] = torch.cumsum(displacements, dim=1)
+def get_toy_smiles(name, n_atoms=None):
+    """Bracket SMILES of the toy molecule: carbons with explicitly zero hydrogens."""
+    if name == "cc":
+        return "[C][C]"
+    if name == "ccc":
+        return "[C][C][C]"
+    if name == "cccccc":
+        return "[C]1[C][C][C][C][C]1"
+    if name == "carbon_chain":
+        return "[C]" * n_atoms
+    raise ValueError(f"Unknown toy molecule: {name}")
 
-    # Center
-    positions[:, :, :2] -= positions[:, :, :2].mean(dim=1, keepdim=True)
 
-    # Bonded edge index (n_samples, 2, n_edges)
-    i = torch.arange(n_atoms - 1)
-    j = i + 1
-    bonded_edge_index = torch.cat([
-        torch.stack([i, j], dim=0),
-        torch.stack([j, i], dim=0)
-    ], dim=1).unsqueeze(0).repeat(n_samples,1, 1)
+TOY_MOLECULES = {
+    "cc": generate_cc_harmonic_2d,
+    "ccc": generate_ccc_harmonic_2d,
+    "cccccc": generate_cccccc_harmonic_2d,
+    "carbon_chain": generate_carbon_chain_2d,
+}
 
-    
-    # ---- Rotations ----
-    if augment_with_rotations:
-        angles = torch.rand(n_samples) * 2 * math.pi
-        cos_a, sin_a = angles.cos(), angles.sin()
-
-        R = torch.stack(
-            [
-                torch.stack([cos_a, -sin_a], dim=1),
-                torch.stack([sin_a,  cos_a], dim=1),
-            ],
-            dim=1,
-        )
-
-        positions[:, :, :2] = torch.matmul(
-            positions[:, :, :2],
-            R.transpose(1, 2)
-        )
-
-    # ---- Permutations ----
-    if augment_with_permutations:
-        perms = torch.stack([torch.randperm(n_atoms) for _ in range(n_samples)])
-        batch_idx = torch.arange(n_samples)[:, None]
-        positions = positions[batch_idx, perms]
-        
-        E = bonded_edge_index.shape[2]
-        batch_idx_edges = batch_idx[:, None].expand(n_samples, 2, E)
-        inv_perms = torch.zeros_like(perms)
-        inv_perms.scatter_(1, perms, torch.arange(n_atoms).repeat(n_samples, 1))
-        bonded_edge_index = inv_perms[batch_idx_edges, bonded_edge_index]
-
-    return positions, bonded_edge_index
 
 def get_dataset(dataset_name="spiral", n_samples=10000, **kwargs):
     """
     Get a dataset by name.
 
     Args:
-        dataset_name: one of ["spiral", "checkerboard", "pinwheel", "rings", "swissroll", "cc"]
+        dataset_name: 2D point clouds ("spiral", "checkerboard", "pinwheel", "rings",
+            "swissroll") or toy molecules ("cc", "ccc", "cccccc", "carbon_chain").
         n_samples: number of samples to generate
         **kwargs: additional arguments for the dataset function
 
     Returns:
-        numpy array of shape (n_samples, 2)
+        point clouds: numpy array of shape (n_samples, 2)
+        toy molecules: positions (n_samples, n_atoms, 3) and bonded edge index
+            (2, n_edges), both in RDKit atom order, as numpy arrays
     """
+    if dataset_name in TOY_MOLECULES:
+        positions, bonded_edge_index = TOY_MOLECULES[dataset_name](
+            n_samples=n_samples, **kwargs
+        )
+        return positions.numpy(), bonded_edge_index.numpy()
+
+    seed = kwargs.get("seed", None)
     if dataset_name == "spiral":
         n_arms = kwargs.get("n_arms", 2)
         noise = kwargs.get("noise", 0.001)
-        seed = kwargs.get("seed", None)
         return make_multi_spiral(n_samples // n_arms, n_arms=n_arms, noise=noise, seed=seed)
     elif dataset_name == "checkerboard":
         noise = kwargs.get("noise", 0.05)
         grid = kwargs.get("grid", 4)
-        seed = kwargs.get("seed", None)
         return make_checkerboard(n_samples, noise=noise, grid=grid, seed=seed)
     elif dataset_name == "pinwheel":
         n_arms = kwargs.get("n_arms", 5)
         noise = kwargs.get("noise", 0.05)
-        seed = kwargs.get("seed", None)
         return make_pinwheel(n_samples, n_arms=n_arms, noise=noise, seed=seed)
     elif dataset_name == "rings":
         noise = kwargs.get("noise", 0.03)
-        seed = kwargs.get("seed", None)
         return make_rings(n_samples, noise=noise, seed=seed)
     elif dataset_name == "swissroll":
         noise = kwargs.get("noise", 0.05)
-        seed = kwargs.get("seed", None)
         return make_swissroll2d(n_samples, noise=noise, seed=seed)
-    elif dataset_name == "cc":
-        r0 = kwargs.get("r0", 1.54)
-        bond_k = kwargs.get("bond_k", 8.0)
-        T = kwargs.get("T", 300.0)
-        augment_with_rotations = kwargs.get("augment_with_rotations", False)
-        seed = kwargs.get("seed", None)
-        positions, bonded_edge_indices = generate_cc_harmonic_2d(
-            n_samples, r0, bond_k, T, augment_with_rotations=augment_with_rotations, 
-            seed=seed
-        )
-        return positions.numpy(), bonded_edge_indices.numpy()
-    elif dataset_name == "ccc":
-        r0 = kwargs.get("r0", 1.54)
-        theta0 = kwargs.get("theta0", 120.0)
-        bond_k = kwargs.get("bond_k", 5.0)
-        angle_k = kwargs.get("angle_k", 1.5)
-        T = kwargs.get("T", 300.0)
-        augment_with_rotations = kwargs.get("augment_with_rotations", False)
-        augment_with_permutations = kwargs.get("augment_with_permutations", False)
-        seed = kwargs.get("seed", None)
-        positions, bonded_edge_indices = generate_ccc_harmonic_2d(
-            n_samples, r0, theta0, bond_k, angle_k, T, 
-            augment_with_rotations=augment_with_rotations, 
-            augment_with_permutations=augment_with_permutations,
-            seed=seed
-        )
-        return positions.numpy(), bonded_edge_indices.numpy()
-    elif dataset_name == "cccccc":
-        r0 = kwargs.get("r0", 1.54)
-        bond_k = kwargs.get("bond_k", 5.0)
-        factor = kwargs.get("factor", 1.25)
-        T = kwargs.get("T", 300.0)
-        augment_with_rotations = kwargs.get("augment_with_rotations", False)
-        augment_with_permutations = kwargs.get("augment_with_permutations", False)
-        seed = kwargs.get("seed", None)
-        positions, bonded_edge_indices = generate_cccccc_harmonic_2d(
-            n_samples, r0, bond_k, factor, T, 
-            augment_with_rotations=augment_with_rotations, 
-            augment_with_permutations=augment_with_permutations,
-            seed=seed
-        )
-        return positions.numpy(), bonded_edge_indices.numpy()
-    elif dataset_name == "carbon_chain":
-        n_atoms = kwargs.get("n_atoms", 8)
-        r0 = kwargs.get("r0", 1.6)
-        theta0 = kwargs.get("theta0", 90.0)
-        bond_k = kwargs.get("bond_k", 5.0)
-        angle_k = kwargs.get("angle_k", 1.5)
-        T = kwargs.get("T", 300.0)
-        augment_with_rotations = kwargs.get("augment_with_rotations", False)
-        augment_with_permutations = kwargs.get("augment_with_permutations", False)
-        seed = kwargs.get("seed", None)
-        positions, bonded_edge_indices = generate_carbon_chain_2d(
-            n_samples, n_atoms, r0, theta0, bond_k, angle_k, T,
-            augment_with_rotations=augment_with_rotations, 
-            augment_with_permutations=augment_with_permutations,
-            seed=seed
-        )
-        return positions.numpy(), bonded_edge_indices.numpy()
     else:
         raise ValueError(f"Unknown dataset: {dataset_name}")
+
 
 class ToyDataset(torch.utils.data.Dataset):
     def __init__(self, name="spiral", n_samples=10000, **kwargs):
@@ -540,51 +377,93 @@ class ToyDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, idx):
         return torch.tensor(self.data[idx], dtype=torch.float32)
-    
 
-class ToyMoleculeDataset(torch.utils.data.Dataset):
+
+class ToyConformerDataset(InMemoryDataset):
+    """
+    One all-carbon toy molecule without hydrogens (bracket SMILES, e.g. ``[C][C][C]``)
+    in the same format as ``ConformerDatasetInMemory``: an item holds the molecule
+    with its conformers stacked in ``pos``. Bonds and atom features are computed from
+    the SMILES by ``FeaturizeMolecule``, like for the real datasets. Symmetries
+    (rotations, graph automorphisms) are added by the usual transforms.
+
+    The conformers are Boltzmann samples of the harmonic toy potential at temperature
+    T, in a fixed frame (T = 0 gives one rigid geometry, so one conformer suffices).
+    Three independent ensembles are generated: item 0 (train), 1 (val), 2 (test).
+    The splits repeat the item index ``n_train`` / ``n_val`` / ``n_test`` times, so
+    an epoch consists of ``n_train`` accesses of the molecule, each with freshly
+    sampled random transforms. The splits are exposed via ``self.splits`` (consumed
+    by ``DataModule``), so no split file on disk is needed.
+
+    Args:
+        name: toy molecule ("cc", "ccc", "cccccc" or "carbon_chain").
+        n_conformers: number of Boltzmann samples per ensemble.
+        n_train / n_val / n_test: number of times the molecule appears in each split.
+        T: temperature of the harmonic fluctuations.
+        seed: seed for the generation.
+        transform: PyG transform applied on access (e.g. augmentation).
+        **kwargs: further arguments for the generator (e.g. r0, theta0, n_atoms).
+    """
+
     def __init__(
-        self, 
-        name="cc", 
-        n_samples=1000, 
-        T=500.0, 
-        augment_with_rotations=False, 
-        augment_with_permutations=False,
-        **kwargs
+        self,
+        name="ccc",
+        n_conformers=1,
+        n_train=128,
+        n_val=16,
+        n_test=16,
+        T=0.0,
+        seed=None,
+        transform=None,
+        **kwargs,
     ):
-        self.positions, self.bonded_edge_indices = get_dataset(
-            name, n_samples=n_samples, T=T, 
-            augment_with_rotations=augment_with_rotations,
-            augment_with_permutations=augment_with_permutations,
-            **kwargs
-        )
-        logger.info(f"Loaded dataset '{name}' with {n_samples} samples.")
-        if augment_with_rotations:
-            logger.info("Augmenting dataset with random rotations.")
-        if augment_with_permutations:
-            logger.info("Augmenting dataset with random permutations.")
+        super().__init__(root=None, transform=transform)
+        self.source = f"toy_{name}"
 
-        self.comp_to_indices = defaultdict(list)
-        for idx in range(len(self)):
-            self.comp_to_indices[self[idx].formula.item()].append(idx)
-        self.compositions = sorted(list(self.comp_to_indices.keys()))
-        
-    def __len__(self):
-        return len(self.positions)
-
-    def __getitem__(self, idx):
-        pos = torch.tensor(self.positions[idx], dtype=torch.float)
-        x = torch.tensor([6]*pos.shape[0], dtype=torch.float)  # Carbon atomic numbers
-        num_atoms = torch.tensor(pos.shape[0], dtype=torch.long)
-        bonded_edge_indices = torch.tensor(self.bonded_edge_indices[idx], dtype=torch.long)
-        data = Data(
-            x=x, 
-            pos=pos, 
-            num_atoms=num_atoms, 
-            bonded_edge_index=bonded_edge_indices,
-            formula=torch.tensor(0, dtype=torch.long),
-            node_attr=torch.ones(pos.shape[0], 1),  # dummy node attr
-            edge_attr=torch.ones(bonded_edge_indices.shape[1], 1)  # dummy edge attr
+        # Generate the three ensembles in one go (positions in RDKit atom order)
+        positions, bonded_edge_index = get_dataset(
+            name, n_samples=3 * n_conformers, T=T, seed=seed, **kwargs
         )
-        data.pos = data.pos - data.pos.mean(dim=0, keepdim=True)  # Center the molecule
-        return data
+        positions = torch.as_tensor(positions, dtype=torch.float)
+        n_atoms = positions.shape[1]
+        smiles = get_toy_smiles(name, n_atoms)
+
+        # Same preprocessing as for the real conformer datasets
+        pre_transform = Compose([RemoveCOMConformer(), FeaturizeMolecule()])
+        atomic_numbers = torch.full((n_atoms,), 6, dtype=torch.long)  # carbons only
+
+        data_list = []
+        for k in range(3):
+            pos_k = positions[k * n_conformers : (k + 1) * n_conformers]
+            data = ConformerData(
+                x=atomic_numbers,  # [num_atoms]
+                x_conf=atomic_numbers.repeat(n_conformers),  # [num_conformers*num_atoms]
+                pos=pos_k.reshape(-1, 3),  # [num_conformers*num_atoms, 3]
+                conformer_index=torch.arange(n_conformers).repeat_interleave(n_atoms),
+                num_atoms=torch.tensor(n_atoms, dtype=torch.long),
+                num_conformers=torch.tensor(n_conformers, dtype=torch.long),
+                smiles=smiles,
+                formula=f"C{n_atoms}",
+            )
+            data_list.append(pre_transform(data))
+
+        # The generator must produce the atoms in RDKit's order of the SMILES
+        bonds_rdkit = set(map(tuple, data_list[0].bonded_edge_index.T.tolist()))
+        bonds_generator = set(map(tuple, torch.as_tensor(bonded_edge_index).T.tolist()))
+        if bonds_rdkit != bonds_generator:
+            raise ValueError(
+                f"Atom order of the '{name}' generator does not match RDKit's order of "
+                f"{smiles}: generator bonds {sorted(bonds_generator)}, RDKit bonds "
+                f"{sorted(bonds_rdkit)}. Update the hardcoded order in toy.py."
+            )
+
+        self._data, self.slices = self.collate(data_list)
+        self.splits = {
+            "train": np.full(n_train, 0, dtype=np.int64),
+            "val": np.full(n_val, 1, dtype=np.int64),
+            "test": np.full(n_test, 2, dtype=np.int64),
+        }
+        logger.info(
+            f"Generated toy molecule '{name}' ({smiles}, T={T}) with {n_conformers} "
+            f"conformer(s) per split."
+        )

@@ -145,6 +145,11 @@ class DataModule(pl.LightningDataModule):
         return self._split_cache[split]
 
     def _load_split_file(self) -> Dict[str, np.ndarray]:
+        # Datasets generated on the fly (e.g. toy datasets) provide their splits directly
+        splits = getattr(self.base_dataset, "splits", None)
+        if splits is not None:
+            return splits
+
         source = getattr(self.base_dataset, "source", "")
         split_suffix = self.split_identifier
         if split_suffix:

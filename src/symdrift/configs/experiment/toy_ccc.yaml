@@ -1,0 +1,42 @@
+# @package _global_
+
+# 2D toy experiment: rigid C-C-C molecule ([C][C][C], T = 0, no augmentation) generated with a
+# small EGNN from a 2D Gaussian prior, using the symmetrized coordinate-space drift.
+defaults:
+  - drifting
+  - override /dataset: toy
+  - override /model: egnn
+  - override /prior: gaussian_2d
+  - override /drifting_field: coordinate_space
+  - override /embedder: null
+
+run:
+  experiment: toy_ccc
+  # descriptive run folder: runs/<experiment>_<date-time>
+  id: ${run.experiment}_${now:%Y%m%d-%H%M%S}
+
+drifting_field:
+  # Align over the graph automorphisms stored in the dataset instead of
+  # brute force over all permutations of equal atom types.
+  brute_force_permutations: false
+
+generative_model:
+  embedder: null # we work in coordinate space, so no need for an embedder
+  n_neg_per_pos: 64
+  sample_every_epoch: 10
+  n_samples: 16
+  # Coverage/matching (COV/MAT) evaluation whenever samples are generated. The RMSD
+  # uses Kabsch alignment (3D) plus the graph automorphisms of the molecule.
+  # RMSD threshold for COV (CCC at T = 0 is a single rigid geometry)
+  threshold: 0.1
+  num_parallel: 0
+  # Save a 2D plot (xy-plane) of data and generated samples whenever samples are generated
+  plot_2d: true
+
+trainer:
+  max_epochs: 100
+
+loggers:
+  wandb_logger:
+    # log locally; set to false to sync to wandb
+    offline: true

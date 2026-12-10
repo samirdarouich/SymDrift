@@ -1,0 +1,18 @@
+# @package _global_
+
+# Drifting in embedding space on the 2D toy C-C-C molecule ([C][C][C], T = 0, no
+# augmentation). The embedding is the vector of pairwise distances, sorted within
+# orbits of atom pairs under the graph automorphisms (orbit_ids from the OrbitIds
+# transform, orbit_type: automorphism). It is invariant to rotations, translations and
+# the automorphisms: for CCC [d(0,1), sorted(d(0,2), d(1,2))]. Hence no alignment and
+# no augmentation are needed.
+defaults:
+  - toy_ccc
+  - override /drifting_field: embedding_space
+  - override /embedder: distance
+
+run:
+  experiment: toy_ccc_embed
+
+generative_model:
+  embedder: ${embedder}

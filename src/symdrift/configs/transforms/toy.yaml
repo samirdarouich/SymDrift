@@ -1,0 +1,42 @@
+# Transforms for the all-carbon toy molecules (no augmentation)
+
+# Draw a random subset of the stored conformers (Boltzmann samples) on every access.
+# No-op if the molecule holds at most n_conformers conformers (e.g. one rigid
+# geometry at T = 0).
+subsample_conformers:
+  _target_: symdrift.datasets.RandomSubsampleConformers
+  n_conformers: 64
+
+# Graph automorphisms of the carbon skeleton (from the bracket SMILES). Saved, so the
+# coordinate-space drift aligns over exactly these permutations; the orbit ids are
+# used by the invariant embedder (embedding-space drift). Atom features are not
+# used to define the automorphisms (only the carbon graph).
+generate_orbit_ids:
+  _target_: symdrift.datasets.transforms.OrbitIds
+  smiles_key: smiles
+  orbit_type: automorphism
+  ignore_hs: false
+  use_atom_features: false
+  max_automorphisms: 10_000
+  save_automorphisms: true
+
+# creates additional batch masks for each conformer and each automorphism
+follow_batch: [x_conf, automorphisms]
+exclude_keys: null
+
+train_transform:
+  _target_: torch_geometric.transforms.Compose
+  transforms:
+    - ${dataset.transforms.subsample_conformers}
+    - ${dataset.transforms.generate_orbit_ids}
+
+val_transform:
+  _target_: torch_geometric.transforms.Compose
+  transforms:
+    - ${dataset.transforms.subsample_conformers}
+    - ${dataset.transforms.generate_orbit_ids}
+
+test_transform:
+  _target_: torch_geometric.transforms.Compose
+  transforms:
+    - ${dataset.transforms.generate_orbit_ids}

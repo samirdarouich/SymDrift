@@ -6,6 +6,7 @@ from typing import Optional, Union
 import numpy as np
 import pytorch_lightning as pl
 import torch
+from ase import Atoms
 from ase.io import write
 from torch_geometric.data import Batch
 
@@ -15,6 +16,7 @@ from symdrift.analysis import (
     get_rmsd_batched_scatter,
     get_validity,
     pca_plot,
+    plot_2d_samples,
     print_covmat_results,
     add_predictions,
 )
@@ -50,6 +52,7 @@ class DriftingMolecules(pl.LightningModule):
         worker_fn_type: str = "rmsd_rdkit_wo_h",
         num_parallel: int = 8,
         grad_norm_max_val: float = 100.0,
+        plot_2d: bool = False,
         **kwargs,
     ):
         """
@@ -88,6 +91,10 @@ class DriftingMolecules(pl.LightningModule):
                 The number of parallel workers/batch size to use for evaluating coverage and matching.
             grad_norm_max_val: float
                 The maximum value for the gradient norm when applying adaptive gradient clipping.
+            plot_2d: bool
+                If True, additionally save a 2D (xy-plane) plot of the data samples and
+                the direct predictions (no alignment) of the first molecule whenever
+                the PCA plot is saved (meant for planar toy molecules).
             **kwargs:
                 Additional hyperparameters to save.
         """
@@ -108,6 +115,7 @@ class DriftingMolecules(pl.LightningModule):
         self.worker_fn_type = worker_fn_type
         self.num_parallel = num_parallel
         self.grad_norm_max_val = grad_norm_max_val
+        self.plot_2d = plot_2d
 
         # gradient clipping queue
         self.gradnorm_queue = Queue()
@@ -499,6 +507,8 @@ class DriftingMolecules(pl.LightningModule):
                     identifier=self.identifier,
                     save_path=f"{save_folder}/pca_plot.png",
                 )
+                if self.plot_2d:
+                    self._plot_2d(batch_pos, batch_sampling, x, n_samples, save_folder)
 
         if step is not None:
             for metric_name, metric in metrics.items():
@@ -516,6 +526,31 @@ class DriftingMolecules(pl.LightningModule):
             self.model.train()
 
         return x, atoms_pred, metrics
+
+    def _plot_2d(self, batch_pos, batch_sampling, x, n_samples, save_folder):
+        """2D plot of the data samples and generated samples of the first molecule."""
+        data = batch_pos.get_example(0)
+        n_atoms = int(data.num_atoms)
+        refs = data.pos.view(-1, n_atoms, 3)
+
+        # The first n_samples graphs of the sampling batch belong to the first molecule
+        # (direct model predictions, no alignment)
+        samples = x[batch_sampling.batch < n_samples].view(n_samples, n_atoms, 3)
+
+        # Save the plotted data samples (the predictions are in sample_db.xyz), so that
+        # the plot can be reproduced from the run folder
+        z = data.x.detach().cpu().numpy()
+        write(
+            f"{save_folder}/data_samples.xyz",
+            [Atoms(numbers=z, positions=p) for p in refs.detach().cpu().numpy()],
+        )
+
+        plot_2d_samples(
+            refs,
+            samples,
+            save_path=f"{save_folder}/samples_2d.png",
+            title=f"{getattr(data, self.identifier, '')} | epoch {self.current_epoch}",
+        )
 
     def _get_pos_atoms(self, batch_pos):
         """Treating each conformer as a separate graph in the batch"""

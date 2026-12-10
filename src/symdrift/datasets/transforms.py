@@ -33,6 +33,7 @@ __all__ = [
     "AlignReaction",
     "TargetReaction",
     "BoltzmannWeightingConformers",
+    "RandomSubsampleConformers",
     "OrbitIds",
     "FeaturizeMolecule",
     "FeaturizeReaction",
@@ -161,15 +162,29 @@ class ConformerAugment(BaseTransform):
         ignore_hs=False,
         use_atom_features=True,
         cache_size: int = 300_000,
+        rotation: str = "3d",
     ):
+        """
+        Args:
+            rotation: "3d" for uniformly random 3D rotations, "2d" for uniformly random
+                rotations about the z-axis only (for planar systems in the xy-plane).
+        """
+        assert rotation in ("3d", "2d"), f"rotation must be '3d' or '2d', got {rotation}"
         self.num_augs = num_augs
         self.rotate = rotate
+        self.rotation = rotation
         self.permute = permute
         self.ignore_hs = ignore_hs
         self.use_atom_features = use_atom_features
         self.cache = BoundedSmilesCache(cache_size)
 
     def get_random_rotation(self):
+        if self.rotation == "2d":
+            # Uniform rotation about the z-axis
+            angle = 2 * torch.pi * torch.rand(())
+            c, s = torch.cos(angle), torch.sin(angle)
+            return torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
         # Sample random unit quaternion
         q = torch.randn(4)
         q = q / q.norm()
@@ -266,7 +281,8 @@ class ConformerAugment(BaseTransform):
         data.pos = torch.cat(pos_list, dim=0)
         data.x_conf = torch.cat(x_list, dim=0)
         data.conformer_index = torch.cat(conf_idx_list, dim=0)
-        data.num_conformers *= self.num_augs
+        # out-of-place: num_conformers may be shared with the dataset cache
+        data.num_conformers = data.num_conformers * self.num_augs
 
         return data
 
@@ -321,6 +337,38 @@ class BoltzmannWeightingConformers(BaseTransform):
         data.num_conformers = data.num_conformers.clamp(max=self.keep_top_n)
         data.conformer_index = data.conformer_index[: self.keep_top_n * num_atoms]
         return data
+
+class RandomSubsampleConformers(BaseTransform):
+    """
+    Keep a random subset of ``n_conformers`` conformers (without replacement) on every
+    access. Molecules with at most ``n_conformers`` conformers are left unchanged.
+
+    Meant for conformers that are samples of a distribution (e.g. Boltzmann samples
+    of a toy molecule), where all conformers are equally weighted. In contrast,
+    ``BoltzmannWeightingConformers`` keeps the conformers with the largest weights.
+    """
+
+    def __init__(self, n_conformers=64):
+        super().__init__()
+        self.n_conformers = n_conformers
+
+    def forward(self, data):
+        num_conformers = int(data.num_conformers)
+        if self.n_conformers is None or num_conformers <= self.n_conformers:
+            return data
+
+        num_atoms = data.x.shape[0]
+        keep = torch.randperm(num_conformers)[: self.n_conformers]
+
+        data.pos = data.pos.view(num_conformers, num_atoms, 3)[keep].reshape(-1, 3)
+        data.x_conf = data.x_conf.view(num_conformers, num_atoms)[keep].reshape(-1)
+        for key in ("energy", "boltzmann_weights", "edge_case_conformers"):
+            if getattr(data, key, None) is not None:
+                data[key] = data[key][keep]
+        data.conformer_index = torch.arange(self.n_conformers).repeat_interleave(num_atoms)
+        data.num_conformers = torch.tensor(self.n_conformers, dtype=torch.long)
+        return data
+
 
 class OrbitIds(BaseTransform):
     def __init__(

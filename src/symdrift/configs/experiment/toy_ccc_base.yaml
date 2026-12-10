@@ -1,0 +1,12 @@
+# @package _global_
+
+# Plain ("base") drifting on the 2D toy C-C-C molecule: same setup as toy_ccc
+# (equivariant EGNN, 2D Gaussian prior, [C][C][C] at T = 0, no augmentation), but the
+# drifting field compares samples without alignment or permutations, i.e. it is not
+# invariant to the symmetries of the equivariant generator.
+defaults:
+  - toy_ccc
+  - override /drifting_field: coordinate_space_naive
+
+run:
+  experiment: toy_ccc_base

@@ -1,11 +1,11 @@
 import torch
 from torch_geometric.utils import get_laplacian, scatter, to_dense_adj
 from symdrift.utils import RankedLogger
-from symdrift.generative import batch_center_systems, sample_noise_like
+from symdrift.generative import batch_center_systems, sample_noise_like, sample_noise_like_2d
 
 logger = RankedLogger(__name__, rank_zero_only=True)
 
-__all__ = ["GaussianSampler", "HarmonicSampler"]
+__all__ = ["GaussianSampler", "Gaussian2DSampler", "HarmonicSampler"]
 
 class GaussianSampler:
     def __init__(self):
@@ -16,6 +16,24 @@ class GaussianSampler:
         if batch is not None:
             x = x.to(batch.device)
         noise = sample_noise_like(x, batch=batch)
+        return noise
+
+class Gaussian2DSampler:
+    """
+    COM-free Gaussian prior restricted to the xy-plane (for 2D toy systems).
+
+    Samples isotropic Gaussian noise in the first two coordinates, centers each
+    system to zero center of geometry and sets all remaining coordinates (z) to 0.
+    """
+
+    def __init__(self):
+        self.type = "gaussian_2d"
+
+    def sample(self, size, batch=None, **kwargs):
+        x = torch.empty(size)
+        if batch is not None:
+            x = x.to(batch.device)
+        noise = sample_noise_like_2d(x, batch=batch)
         return noise
 
 class HarmonicSampler:

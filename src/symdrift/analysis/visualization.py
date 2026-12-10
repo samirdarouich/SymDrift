@@ -243,3 +243,79 @@ def pca_plot(refs, samples, embedder, identifier="smiles", save_path=None):
     if save_path is not None:
         fig.savefig(save_path)
     plt.close()
+
+
+
+def plot_2d_samples(
+    refs,
+    samples,
+    save_path=None,
+    title=None,
+    max_refs=64,
+):
+    """
+    Plot the xy-plane of data samples and generated samples of one (planar) molecule,
+    as they are (no alignment, no permutation).
+
+    Three panels with a common scale:
+      1. data samples (as used as positives in training),
+      2. generated samples (direct model predictions),
+      3. both overlaid in the same frame (data in grey).
+    Atoms are coloured by their index, so that the atom ordering is visible.
+
+    Args:
+        refs: (C, n_atoms, 3) data samples (conformers).
+        samples: (S, n_atoms, 3) generated samples.
+        save_path: where to save the figure (returned and not closed if None).
+        title: figure title.
+        max_refs: maximum number of data samples to plot.
+    """
+    refs = torch.as_tensor(refs).detach().float().cpu()[:max_refs]
+    samples = torch.as_tensor(samples).detach().float().cpu()
+    n_atoms = refs.shape[1]
+
+    colors = plt.cm.tab10(np.arange(n_atoms) % 10)
+
+    def draw(ax, mols, color_atoms=True, alpha=0.6, size=30, color="grey"):
+        for mol in mols:
+            ax.scatter(
+                mol[:, 0], mol[:, 1], s=size, zorder=2, alpha=alpha,
+                c=colors if color_atoms else color, edgecolors="none",
+            )
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5.2))
+    draw(axes[0], refs)
+    axes[0].set_title(f"Data samples ({len(refs)})")
+    draw(axes[1], samples)
+    axes[1].set_title(f"Generated samples ({len(samples)})")
+    draw(axes[2], refs, color_atoms=False, alpha=0.25, size=60)
+    draw(axes[2], samples)
+    axes[2].set_title("Overlay (data in grey)")
+
+    lim = 1.1 * max(
+        refs[..., :2].abs().max().item(), samples[..., :2].abs().max().item(), 1e-3
+    )
+    for ax in axes:
+        ax.set_xlim(-lim, lim)
+        ax.set_ylim(-lim, lim)
+        ax.set_aspect("equal")
+        ax.set_xlabel("x")
+        ax.grid(alpha=0.3)
+    axes[0].set_ylabel("y")
+
+    handles = [
+        plt.Line2D([], [], marker="o", ls="", color=colors[i], label=f"atom {i}")
+        for i in range(n_atoms)
+    ]
+    axes[2].legend(handles=handles, loc="upper right", fontsize=8)
+
+    max_z = max(refs[..., 2].abs().max().item(), samples[..., 2].abs().max().item())
+    fig.suptitle(
+        (f"{title} | " if title else "") + f"max |z| = {max_z:.1e} (xy-plane shown)"
+    )
+    fig.tight_layout()
+
+    if save_path is None:
+        return fig
+    fig.savefig(save_path, dpi=120)
+    plt.close(fig)

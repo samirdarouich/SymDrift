@@ -1,0 +1,29 @@
+# Transforms for the all-carbon toy molecules with augmentation:
+# every conformer is replicated "num_augs" times, each copy rotated about the z-axis
+# (2D, the toy molecules lie in the xy-plane) and permuted by a graph automorphism.
+defaults:
+  - toy
+  - _self_
+
+augment_conformers:
+  _target_: symdrift.datasets.ConformerAugment
+  num_augs: 8
+  rotate: true
+  rotation: 2d
+  permute: true
+  ignore_hs: false
+  use_atom_features: false
+
+train_transform:
+  _target_: torch_geometric.transforms.Compose
+  transforms:
+    - ${dataset.transforms.subsample_conformers}
+    - ${dataset.transforms.augment_conformers}
+    - ${dataset.transforms.generate_orbit_ids}
+
+val_transform:
+  _target_: torch_geometric.transforms.Compose
+  transforms:
+    - ${dataset.transforms.subsample_conformers}
+    - ${dataset.transforms.augment_conformers}
+    - ${dataset.transforms.generate_orbit_ids}

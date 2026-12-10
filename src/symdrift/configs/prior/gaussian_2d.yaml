@@ -1,0 +1,3 @@
+# Use COM free Gaussian prior restricted to the xy-plane (z = 0).
+# Intended for 2D toy systems (e.g. the ccc toy molecule).
+_target_: symdrift.generative.Gaussian2DSampler

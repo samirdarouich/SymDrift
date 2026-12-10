@@ -8,7 +8,7 @@ from .molecule import (
 )
 from .reaction import ReactionDataset
 from .sampler import CompositionBatchSampler
-from .toy import ToyDataset, ToyMoleculeDataset
+from .toy import ToyConformerDataset, ToyDataset
 from .transforms import (
     BoltzmannWeightingConformers,
     OrbitIds,
@@ -16,4 +16,5 @@ from .transforms import (
     FeaturizeMolecule,
     RandomPermute,
     RandomRotate,
+    RandomSubsampleConformers,
 )

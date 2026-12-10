@@ -1,9 +1,9 @@
 # taken from: https://github.com/ehoogeboom/e3_diffusion_for_molecules/blob/main/egnn/egnn_new.py
 import torch
 from torch import nn
-from torch_geometric.nn import radius_graph
 
 from symdrift.model.painn import GaussianRBF, TimestepEmbedder
+from symdrift.model.utils import extend_bond_index
 from symdrift.generative import batch_center_systems
 
 __all__ = ["EGNN"]
@@ -300,12 +300,37 @@ class EGNN(nn.Module):
         max_neighbors=32,
         out_node_nf=None,
         use_noise_schedule_sigma_encoding=False,
+        edge_attr_dim=0,
+        edge_one_hot=False,
+        edge_one_hot_types=5,
         **kwargs,
     ):
+        """
+        Edge construction (as in the ET-Flow model): the graph is the radius graph,
+        extended by the molecular bonds if the data provides ``bonded_edge_index``
+        (see ``extend_bond_index``). Each edge gets a type: 0 for radius edges,
+        bond type + 1 for bonds (``edge_attr``), or 1 for bonds without ``edge_attr``.
+
+        Args (edge types):
+            edge_attr_dim: size of the edge type feature appended to the input edge
+                features. 0 (default) ignores the edge types (bonds are still added to
+                the graph); 1 uses the edge type as a scalar; with ``edge_one_hot`` it
+                must be ``edge_one_hot_types + 1``.
+            edge_one_hot: encode the edge types one-hot.
+            edge_one_hot_types: number of bond types for the one-hot encoding.
+        """
         super(EGNN, self).__init__()
+        if edge_one_hot:
+            assert edge_attr_dim == edge_one_hot_types + 1, (
+                f"With edge_one_hot, edge_attr_dim must be edge_one_hot_types + 1 "
+                f"= {edge_one_hot_types + 1}, got {edge_attr_dim}"
+            )
         self.hidden_nf = sphere_channels
         self.cutoff = max_radius
         self.max_neighbors = max_neighbors
+        self.edge_attr_dim = edge_attr_dim
+        self.edge_one_hot = edge_one_hot
+        self.edge_one_hot_types = edge_one_hot_types
         self.device = device
         self.n_layers = num_layers
         self.coords_range_layer = float(coords_range / num_layers)
@@ -322,6 +347,8 @@ class EGNN(nn.Module):
         else:
             edge_feat_nf = in_edge_nf
             self.radial_basis = None
+        # edge type features are appended to the input edge features
+        edge_feat_nf = edge_feat_nf + edge_attr_dim
 
         self.embedding = nn.Embedding(100, sphere_channels)
         for i in range(0, num_layers):
@@ -368,14 +395,20 @@ class EGNN(nn.Module):
         atomic_numbers = data.x.long()
         x = data.pos
 
-        # compute graph connectivity
-        idx_j, idx_i = radius_graph(
-            x=data.pos,
-            r=self.cutoff,
+        # compute graph connectivity: radius graph, extended by the molecular bonds if
+        # given (otherwise just the radius graph), with edge types (0 = radius edge)
+        edge_index, edge_type = extend_bond_index(
+            pos=data.pos,
             batch=data.batch,
-            max_num_neighbors=self.max_neighbors,
+            bond_index=data.get("bonded_edge_index", None),
+            bond_attr=data.get("edge_attr", None),
+            one_hot=self.edge_one_hot,
+            one_hot_types=self.edge_one_hot_types,
+            cutoff=self.cutoff,
+            max_neighbors=self.max_neighbors,
         )
-        data.edge_index = torch.stack([idx_j, idx_i], dim=0)
+        idx_j, idx_i = edge_index
+        data.edge_index = edge_index
 
         # EGNN definition works with edge index where the receiver is the first index,
         # but radius_graph returns sender-receiver order, so we swap them here
@@ -387,6 +420,13 @@ class EGNN(nn.Module):
         # Embedding of distances
         if self.radial_basis is not None:
             distances = self.radial_basis(distances).squeeze(1)
+
+        # Append the edge types (bond information) to the input edge features
+        if self.edge_attr_dim > 0:
+            edge_type = edge_type.float()
+            if edge_type.dim() == 1:
+                edge_type = edge_type.unsqueeze(1)
+            distances = torch.cat([distances, edge_type], dim=1)
 
         h = self.embedding(atomic_numbers)
         

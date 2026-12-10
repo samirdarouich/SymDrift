@@ -1,0 +1,61 @@
+# All-carbon toy molecule without hydrogens (bracket SMILES, e.g. [C][C][C]),
+# generated on the fly in the conformer format of the real datasets: a single
+# molecule whose conformers are Boltzmann samples of a harmonic toy potential.
+# Augmentation (2D rotations, graph automorphisms) is done by the transforms:
+# use dataset/transforms=toy_augment to switch it on.
+defaults:
+  - /transforms@transforms: toy
+  - _self_
+
+# Toy molecule: cc | ccc | cccccc | carbon_chain
+name: ccc
+identifier: smiles
+
+# Temperature of the harmonic bond/angle fluctuations (0 = one rigid geometry)
+T: 0.0
+
+# Number of stored Boltzmann samples per split (1 is enough at T = 0; for T > 0
+# increase it, the transforms subsample transforms.subsample_conformers.n_conformers
+# of them on every access)
+n_conformers: 1
+
+# Number of times the molecule appears per split (one epoch = n_train accesses,
+# each with freshly sampled random transforms)
+n_train: 128
+n_val: 16
+n_test: 16
+seed: ${seed}
+
+# Batch size = number of accesses of the molecule per batch
+batch_size: 8
+test_batch_size: 1
+
+# Dataloader parameters
+num_workers: 0
+persistent_workers: false
+pin_memory: false
+
+datamodule:
+  _target_: symdrift.datasets.DataModule
+  dataset:
+    _target_: symdrift.datasets.ToyConformerDataset
+    name: ${dataset.name}
+    n_conformers: ${dataset.n_conformers}
+    n_train: ${dataset.n_train}
+    n_val: ${dataset.n_val}
+    n_test: ${dataset.n_test}
+    T: ${dataset.T}
+    seed: ${dataset.seed}
+  train_transform: ${dataset.transforms.train_transform}
+  val_transform: ${dataset.transforms.val_transform}
+  test_transform: ${dataset.transforms.test_transform}
+  train_batch_size: ${dataset.batch_size}
+  val_batch_size: ${dataset.batch_size}
+  test_batch_size: ${dataset.test_batch_size}
+  num_workers: ${dataset.num_workers}
+  pin_memory: ${dataset.pin_memory}
+  persistent_workers: ${dataset.persistent_workers}
+  follow_batch: ${dataset.transforms.follow_batch}
+  exclude_keys: ${dataset.transforms.exclude_keys}
+  shuffle_train: true
+  drop_last_train: false
