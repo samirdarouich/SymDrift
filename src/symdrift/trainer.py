@@ -9,6 +9,7 @@ import torch
 from ase import Atoms
 from ase.io import write
 from torch_geometric.data import Batch
+from torch_scatter import scatter_mean
 
 from symdrift.analysis import (
     batch_inputs_to_atoms,
@@ -53,6 +54,7 @@ class DriftingMolecules(pl.LightningModule):
         num_parallel: int = 8,
         grad_norm_max_val: float = 100.0,
         plot_2d: bool = False,
+        loss_type: str = "rmsd",
         **kwargs,
     ):
         """
@@ -95,6 +97,15 @@ class DriftingMolecules(pl.LightningModule):
                 If True, additionally save a 2D (xy-plane) plot of the data samples and
                 the direct predictions (no alignment) of the first molecule whenever
                 the PCA plot is saved (meant for planar toy molecules).
+            loss_type: str
+                Loss between the prediction x and its drifted target sg(x + V) in
+                coordinate space, per molecule:
+                "rmsd": sqrt(mean_atoms ||V||^2). Its gradient has the same size for
+                    every molecule (only the direction of V matters), i.e. it acts as a
+                    per-molecule normalization of the drift.
+                "mse": mean_atoms ||V||^2 (Eq. 2 of the paper). Its gradient is
+                    proportional to V, so the size of the drift is kept.
+                The embedding-space loss is always the MSE.
             **kwargs:
                 Additional hyperparameters to save.
         """
@@ -106,6 +117,9 @@ class DriftingMolecules(pl.LightningModule):
         self.embedder = embedder
         self.prior_sampler = prior_sampler
         self.only_pos_drift = only_pos_drift
+        if loss_type not in ("rmsd", "mse"):
+            raise ValueError(f"loss_type must be 'rmsd' or 'mse', got {loss_type!r}")
+        self.loss_type = loss_type
         self.sample_every_epoch = sample_every_epoch
         self.identifier = identifier
         self.save_folder = save_folder
@@ -218,10 +232,16 @@ class DriftingMolecules(pl.LightningModule):
         else:
             x_drifted = (x + V_total).detach()
 
-        # Compute RMSD loss
-        loss = get_rmsd_batched_scatter(
-            x, x_drifted, batch_neg.batch, eps=1e-12
-        ).mean()
+        if self.loss_type == "rmsd":
+            # RMSD per molecule (gradient size independent of the drift size)
+            loss = get_rmsd_batched_scatter(
+                x, x_drifted, batch_neg.batch, eps=1e-12
+            ).mean()
+        else:
+            # MSE per molecule: mean over atoms of the squared drift (gradient ~ V)
+            loss = scatter_mean(
+                ((x - x_drifted) ** 2).sum(-1), batch_neg.batch, dim=0
+            ).mean()
 
         # Log metrics
         metrics = {"loss": loss}

@@ -9,6 +9,75 @@ from symdrift.alignment import (
 )
 
 
+KERNEL_NORMALIZATIONS = ("one_sided", "two_sided", "none")
+
+
+def resolve_kernel_normalization(kernel_normalization=None, normalize_over_x=False):
+    """Kernel normalization mode. If not given, falls back to the (older) flag
+    normalize_over_x: True -> "two_sided", False -> "one_sided"."""
+    if kernel_normalization is None:
+        kernel_normalization = "two_sided" if normalize_over_x else "one_sided"
+    if kernel_normalization not in KERNEL_NORMALIZATIONS:
+        raise ValueError(
+            f"kernel_normalization must be one of {KERNEL_NORMALIZATIONS}, "
+            f"got {kernel_normalization!r}"
+        )
+    return kernel_normalization
+
+
+def compute_kernel(logit_pos, logit_neg, kernel_normalization):
+    """Kernel weights of every x to every y from the logits -dist / temperature.
+
+    Args:
+        logit_pos: (T, N, N_pos) logits to the positive samples.
+        logit_neg: (T, N, N_neg) logits to the negative samples.
+        kernel_normalization:
+            "one_sided": softmax over y, i.e. every row sums to 1 (weighted mean).
+            "two_sided": geometric mean of the softmax over y and the softmax over x,
+                re-normalized over y (every row sums to 1).
+            "none": raw kernel exp(-dist / T), averaged over y (divided by N_pos /
+                N_neg): k(x, y) = exp(-d(x, y) / T) / N_y. This equals the one-sided
+                kernel times the mean kernel mass of x, i.e. samples far from all y get
+                little drift, and attraction vs. repulsion is decided by which side is
+                closer on average (not by the number of samples). The size of the
+                drift is part of the result, so it must not be normalized afterwards
+                (normalize_drift=False); far from the data the kernel may underflow
+                to 0 in float32 (e.g. exp(-2 / 0.02) = exp(-100) ~ 4e-44), i.e. no
+                drift there.
+
+    Returns:
+        w_pos: (T, N, N_pos), w_neg: (T, N, N_neg)
+    """
+    if kernel_normalization == "two_sided":
+        # Two-sided: geometric mean of the softmax over y and the softmax over x,
+        # re-normalized over y. Computed in log space as
+        #   softmax_y( 1/2 * (log_softmax_y + log_softmax_x) ),
+        # which is mathematically identical but cannot underflow: in probability
+        # space, samples that are nearest to no target got a row sum < 1e-12,
+        # i.e. zero drift (-> sqrt(0) NaN gradients / drift-normalization runaway).
+        w_pos = torch.softmax(
+            0.5 * (logit_pos.log_softmax(dim=-1) + logit_pos.log_softmax(dim=-2)),
+            dim=-1,
+        )
+        w_neg = torch.softmax(
+            0.5 * (logit_neg.log_softmax(dim=-1) + logit_neg.log_softmax(dim=-2)),
+            dim=-1,
+        )
+    elif kernel_normalization == "one_sided":
+        w_pos = torch.softmax(logit_pos, dim=-1)  # softmax over y (columns)
+        w_neg = torch.softmax(logit_neg, dim=-1)  # softmax over y (columns)
+    elif kernel_normalization == "none":
+        # raw kernel, averaged over number of y samples (N_pos / N_neg)
+        w_pos = logit_pos.exp() / logit_pos.shape[-1]
+        w_neg = logit_neg.exp() / logit_neg.shape[-1]
+    else:
+        raise ValueError(
+            f"kernel_normalization must be one of {KERNEL_NORMALIZATIONS}, "
+            f"got {kernel_normalization!r}"
+        )
+    return w_pos, w_neg
+
+
 class DriftingField:
     def __init__(
         self,
@@ -16,15 +85,28 @@ class DriftingField:
         mask_self=True,
         normalize_over_x=False,
         normalize_drift=True,
+        kernel_normalization=None,
         **kwargs,
     ):
+        """
+        kernel_normalization: "one_sided", "two_sided" or "none" (see
+            compute_kernel). If None, normalize_over_x decides: True -> "two_sided",
+            False -> "one_sided". "none" requires normalize_drift=False.
+        """
         if temperatures is None:
             temperatures = torch.tensor([1.0])
         self.set_temperatures(temperatures)
 
         self.mask_self = mask_self
-        self.normalize_over_x = normalize_over_x
+        self.kernel_normalization = resolve_kernel_normalization(
+            kernel_normalization, normalize_over_x
+        )
+        self.normalize_over_x = self.kernel_normalization == "two_sided"
         self.normalize_drift = normalize_drift
+        assert not (self.kernel_normalization == "none" and self.normalize_drift), (
+            "kernel_normalization='none' keeps the size of the drift, which the drift "
+            "normalization would remove again: set normalize_drift=False."
+        )
 
     def set_temperatures(self, temperatures):
         if isinstance(temperatures, (float, int)):
@@ -69,25 +151,10 @@ class DriftingField:
             self.temperatures[:, None, None] * D**0.5
         )  # (Ts, N, N_neg)
 
-        # Compute kernel (normalize over y and optionally over x)
-        if self.normalize_over_x:
-            # Two-sided: geometric mean of the softmax over y and the softmax over x,
-            # re-normalized over y. Computed in log space as
-            #   softmax_y( 1/2 * (log_softmax_y + log_softmax_x) ),
-            # which is mathematically identical but cannot underflow: in probability
-            # space, samples that are nearest to no target got a row sum < 1e-12,
-            # i.e. zero drift (-> sqrt(0) NaN gradients / drift-normalization runaway).
-            w_pos = torch.softmax(
-                0.5 * (logit_pos.log_softmax(dim=-1) + logit_pos.log_softmax(dim=-2)),
-                dim=-1,
-            )
-            w_neg = torch.softmax(
-                0.5 * (logit_neg.log_softmax(dim=-1) + logit_neg.log_softmax(dim=-2)),
-                dim=-1,
-            )
-        else:
-            w_pos = torch.softmax(logit_pos, dim=-1)  # softmax over y (columns)
-            w_neg = torch.softmax(logit_neg, dim=-1)  # softmax over y (columns)
+        # Compute kernel (one-sided, two-sided or unnormalized) (T, N, N_pos/N_neg)
+        w_pos, w_neg = compute_kernel(
+            logit_pos, logit_neg, self.kernel_normalization
+        )
 
         # 7. Compute drift as weighted average of differences (T is dim=0, x is dim=1, y is dim=2).
         # Aim is compute the drift for each molecule in x as a weighted average of the
@@ -130,13 +197,26 @@ class EquivariantDriftingField:
         max_iter=3,
         tol=1e-2,
         rotate_before=True,
+        kernel_normalization=None,
     ):
+        """
+        kernel_normalization: "one_sided", "two_sided" or "none" (see
+            compute_kernel). If None, normalize_over_x decides: True -> "two_sided",
+            False -> "one_sided". "none" requires normalize_drift=False.
+        """
         if temperatures is None:
             temperatures = torch.tensor([1.0])
         self.set_temperatures(temperatures)
         self.mask_self = mask_self
-        self.normalize_over_x = normalize_over_x
+        self.kernel_normalization = resolve_kernel_normalization(
+            kernel_normalization, normalize_over_x
+        )
+        self.normalize_over_x = self.kernel_normalization == "two_sided"
         self.normalize_drift = normalize_drift
+        assert not (self.kernel_normalization == "none" and self.normalize_drift), (
+            "kernel_normalization='none' keeps the size of the drift, which the drift "
+            "normalization would remove again: set normalize_drift=False."
+        )
         self.aligned = aligned
         self.permuted = permuted
         self.brute_force_permutations = brute_force_permutations
@@ -280,25 +360,10 @@ class EquivariantDriftingField:
             -dist_neg.unsqueeze(0) / self.temperatures[:, None, None]
         )  # (Ts, N, N_neg)
 
-        # Compute kernel (normalize over y and optionally over x) (T, N, N_pos/N_neg)
-        if self.normalize_over_x:
-            # Two-sided: geometric mean of the softmax over y and the softmax over x,
-            # re-normalized over y. Computed in log space as
-            #   softmax_y( 1/2 * (log_softmax_y + log_softmax_x) ),
-            # which is mathematically identical but cannot underflow: in probability
-            # space, samples that are nearest to no target got a row sum < 1e-12,
-            # i.e. zero drift (-> sqrt(0) NaN gradients / drift-normalization runaway).
-            w_pos = torch.softmax(
-                0.5 * (logit_pos.log_softmax(dim=-1) + logit_pos.log_softmax(dim=-2)),
-                dim=-1,
-            )
-            w_neg = torch.softmax(
-                0.5 * (logit_neg.log_softmax(dim=-1) + logit_neg.log_softmax(dim=-2)),
-                dim=-1,
-            )
-        else:
-            w_pos = torch.softmax(logit_pos, dim=-1)  # softmax over y (columns)
-            w_neg = torch.softmax(logit_neg, dim=-1)  # softmax over y (columns)
+        # Compute kernel (one-sided, two-sided or unnormalized) (T, N, N_pos/N_neg)
+        w_pos, w_neg = compute_kernel(
+            logit_pos, logit_neg, self.kernel_normalization
+        )
 
         # 7. Compute drift as weighted average of differences (T is dim=0, x is dim=1, y is dim=2).
         # Aim is compute the drift for each molecule in x as a weighted average of the

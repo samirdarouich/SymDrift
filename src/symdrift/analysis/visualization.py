@@ -252,12 +252,18 @@ def plot_2d_samples(
     save_path=None,
     title=None,
     max_refs=64,
+    lim_factor=2.0,
 ):
     """
     Plot the xy-plane of data samples and generated samples of one (planar) molecule,
     as they are (no alignment, no permutation).
 
-    Three panels with a common scale:
+    Three panels with a common scale, set by the data: the axes reach lim_factor times
+    the largest distance of a data atom from the origin, so that imperfect predictions
+    are still visible while diverged ones do not shrink the data to a point. The title
+    states how many generated samples lie (partly) outside the view.
+
+    Panels:
       1. data samples (as used as positives in training),
       2. generated samples (direct model predictions),
       3. both overlaid in the same frame (data in grey).
@@ -269,6 +275,8 @@ def plot_2d_samples(
         save_path: where to save the figure (returned and not closed if None).
         title: figure title.
         max_refs: maximum number of data samples to plot.
+        lim_factor: axis range relative to the data extent (largest atom distance from
+            the origin, rotation invariant).
     """
     refs = torch.as_tensor(refs).detach().float().cpu()[:max_refs]
     samples = torch.as_tensor(samples).detach().float().cpu()
@@ -292,9 +300,9 @@ def plot_2d_samples(
     draw(axes[2], samples)
     axes[2].set_title("Overlay (data in grey)")
 
-    lim = 1.1 * max(
-        refs[..., :2].abs().max().item(), samples[..., :2].abs().max().item(), 1e-3
-    )
+    # common range from the data (plus margin for imperfect predictions)
+    lim = lim_factor * max(refs[..., :2].norm(dim=-1).max().item(), 1e-3)
+    n_outside = (samples[..., :2].abs() > lim).any(dim=-1).any(dim=-1).sum().item()
     for ax in axes:
         ax.set_xlim(-lim, lim)
         ax.set_ylim(-lim, lim)
@@ -310,8 +318,17 @@ def plot_2d_samples(
     axes[2].legend(handles=handles, loc="upper right", fontsize=8)
 
     max_z = max(refs[..., 2].abs().max().item(), samples[..., 2].abs().max().item())
+    outside = ""
+    if n_outside > 0:
+        max_r = samples[..., :2].norm(dim=-1).max().item()
+        outside = (
+            f"\n{n_outside}/{len(samples)} generated samples (partly) outside the view"
+            f" (max distance from origin {max_r:.2g})"
+        )
     fig.suptitle(
-        (f"{title} | " if title else "") + f"max |z| = {max_z:.1e} (xy-plane shown)"
+        (f"{title} | " if title else "")
+        + f"max |z| = {max_z:.1e} (xy-plane shown)"
+        + outside
     )
     fig.tight_layout()
 

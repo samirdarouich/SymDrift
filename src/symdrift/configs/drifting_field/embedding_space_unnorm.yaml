@@ -1,0 +1,9 @@
+
+# Drifting in embedding space with an unnormalized kernel:
+# k(x, y) = exp(-d(x, y) / T) / N_y instead of a softmax over y.
+_target_: symdrift.generative.DriftingField
+temperatures: [0.02, 0.05, 0.2]
+# "one_sided" (softmax over y), "two_sided" (softmax over y and x) or "none"
+kernel_normalization: none
+# no normalization at all: the size of the drift is part of the result
+normalize_drift: false

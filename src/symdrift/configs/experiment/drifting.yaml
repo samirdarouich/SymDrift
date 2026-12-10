@@ -44,6 +44,11 @@ generative_model:
   # This will only use attractive drift
   only_pos_drift: false 
 
+  # Loss between x and its drifted target sg(x + V) in coordinate space (per molecule):
+  # "rmsd" (gradient size independent of the drift size, i.e. only the direction of V
+  # matters) or "mse" (gradient proportional to V). Embedding space always uses MSE.
+  loss_type: rmsd
+
   # Number of negative samples to use per positive sample
   n_neg_per_pos: 64
 
